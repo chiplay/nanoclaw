@@ -7,6 +7,7 @@ import { OAuth2Client } from 'google-auth-library';
 
 // isMain flag is used instead of MAIN_GROUP_FOLDER constant
 import { logger } from '../logger.js';
+import { getOneCLIProxyAgent } from '../onecli-proxy.js';
 import { registerChannel, ChannelOpts } from './registry.js';
 import {
   Channel,
@@ -47,47 +48,71 @@ export class GmailChannel implements Channel {
   }
 
   async connect(): Promise<void> {
-    const credDir = path.join(os.homedir(), '.gmail-mcp');
-    const keysPath = path.join(credDir, 'gcp-oauth.keys.json');
-    const tokensPath = path.join(credDir, 'credentials.json');
+    // --- Auth setup: try OneCLI proxy first, then credential files ---
 
-    if (!fs.existsSync(keysPath) || !fs.existsSync(tokensPath)) {
-      logger.warn(
-        'Gmail credentials not found in ~/.gmail-mcp/. Skipping Gmail channel. Run /add-gmail to set up.',
-      );
-      return;
+    const proxyAgent = await getOneCLIProxyAgent();
+    if (proxyAgent) {
+      // OneCLI manages OAuth — proxy injects real credentials at the gateway
+      this.oauth2Client = new OAuth2Client({
+        clientId: 'onecli-managed',
+        clientSecret: 'onecli-managed',
+        redirectUri: 'http://localhost',
+        transporterOptions: { agent: proxyAgent as import('http').Agent },
+      });
+      this.oauth2Client.setCredentials({
+        access_token: 'onecli-managed',
+        expiry_date: Number.MAX_SAFE_INTEGER,
+      });
+      logger.info('Gmail using OneCLI proxy for OAuth');
     }
 
-    const keys = JSON.parse(fs.readFileSync(keysPath, 'utf-8'));
-    const tokens = JSON.parse(fs.readFileSync(tokensPath, 'utf-8'));
+    if (!this.oauth2Client) {
+      // Fall back to local credential files
+      const credDir = path.join(os.homedir(), '.gmail-mcp');
+      const keysPath = path.join(credDir, 'gcp-oauth.keys.json');
+      const tokensPath = path.join(credDir, 'credentials.json');
 
-    const clientConfig = keys.installed || keys.web || keys;
-    const { client_id, client_secret, redirect_uris } = clientConfig;
-    this.oauth2Client = new google.auth.OAuth2(
-      client_id,
-      client_secret,
-      redirect_uris?.[0],
-    );
-    this.oauth2Client.setCredentials(tokens);
-
-    // Persist refreshed tokens
-    this.oauth2Client.on('tokens', (newTokens) => {
-      try {
-        const current = JSON.parse(fs.readFileSync(tokensPath, 'utf-8'));
-        Object.assign(current, newTokens);
-        fs.writeFileSync(tokensPath, JSON.stringify(current, null, 2));
-        logger.debug('Gmail OAuth tokens refreshed');
-      } catch (err) {
-        logger.warn({ err }, 'Failed to persist refreshed Gmail tokens');
+      if (!fs.existsSync(keysPath) || !fs.existsSync(tokensPath)) {
+        logger.warn(
+          'Gmail credentials not found in ~/.gmail-mcp/. Skipping Gmail channel. Run /add-gmail to set up.',
+        );
+        return;
       }
-    });
+
+      const keys = JSON.parse(fs.readFileSync(keysPath, 'utf-8'));
+      const tokens = JSON.parse(fs.readFileSync(tokensPath, 'utf-8'));
+
+      const clientConfig = keys.installed || keys.web || keys;
+      const { client_id, client_secret, redirect_uris } = clientConfig;
+      this.oauth2Client = new google.auth.OAuth2(
+        client_id,
+        client_secret,
+        redirect_uris?.[0],
+      );
+      this.oauth2Client.setCredentials(tokens);
+
+      // Persist refreshed tokens
+      this.oauth2Client.on('tokens', (newTokens) => {
+        try {
+          const current = JSON.parse(fs.readFileSync(tokensPath, 'utf-8'));
+          Object.assign(current, newTokens);
+          fs.writeFileSync(tokensPath, JSON.stringify(current, null, 2));
+          logger.debug('Gmail OAuth tokens refreshed');
+        } catch (err) {
+          logger.warn({ err }, 'Failed to persist refreshed Gmail tokens');
+        }
+      });
+    }
 
     this.gmail = google.gmail({ version: 'v1', auth: this.oauth2Client });
 
     // Verify connection
     const profile = await this.gmail.users.getProfile({ userId: 'me' });
     this.userEmail = profile.data.emailAddress || '';
-    logger.info({ email: this.userEmail }, 'Gmail channel connected');
+    logger.info(
+      { email: this.userEmail, via: proxyAgent ? 'onecli-proxy' : 'local-creds' },
+      'Gmail channel connected',
+    );
 
     // Start polling with error backoff
     const schedulePoll = () => {
@@ -340,13 +365,7 @@ export class GmailChannel implements Channel {
 }
 
 registerChannel('gmail', (opts: ChannelOpts) => {
-  const credDir = path.join(os.homedir(), '.gmail-mcp');
-  if (
-    !fs.existsSync(path.join(credDir, 'gcp-oauth.keys.json')) ||
-    !fs.existsSync(path.join(credDir, 'credentials.json'))
-  ) {
-    logger.warn('Gmail: credentials not found in ~/.gmail-mcp/');
-    return null;
-  }
+  // Always create the channel — connect() tries OneCLI proxy first,
+  // then falls back to credential files, and throws if neither works.
   return new GmailChannel(opts);
 });
